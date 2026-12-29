@@ -677,7 +677,12 @@ pub fn decode_invitation(value: &str) -> Result<Value, CommonroomError> {
             .map_err(|_| invalid_request("invitation is not a commonroom capability"))?
     } else {
         let encoded = text.strip_prefix(INVITATION_PREFIX).unwrap_or(text);
-        let padding = "=".repeat((4 - (encoded.len() % 4)) % 4);
+        let remainder = encoded.len() % 4;
+        let padding = if remainder == 0 {
+            String::new()
+        } else {
+            "=".repeat(4 - remainder)
+        };
         let raw = base64::engine::general_purpose::URL_SAFE
             .decode(format!("{encoded}{padding}"))
             .map_err(|_| invalid_request("invitation is not a commonroom capability"))?;
@@ -789,5 +794,281 @@ mod tests {
             capabilities_from_permissions(Some("read")).unwrap(),
             vec!["read".to_string(), "observe".to_string()]
         );
+    }
+}
+
+#[cfg(test)]
+mod boundary_tests {
+    use super::*;
+    use serde_json::json;
+
+    fn doc() -> Value {
+        serde_json::json!({
+            "transport": {"type": "loopback", "address": "127.0.0.1", "port": 9},
+            "workspace_id": "workspace_abc",
+            "secret": "secret-value",
+            "expires_at": "2099-01-01T00:00:00+00:00",
+            "capabilities": ["read", "observe"]
+        })
+    }
+
+    #[test]
+    fn encode_requires_a_transport_hint() {
+        let mut missing = doc();
+        missing.as_object_mut().unwrap().remove("transport");
+        let err = encode_invitation(&missing).unwrap_err();
+        assert_eq!(err.code, "invalid_request");
+        assert_eq!(err.message, "invitation missing transport");
+    }
+
+    #[test]
+    fn encode_prefers_the_transports_list_and_copies_it_to_transport() {
+        let mut document = doc();
+        document["transports"] = serde_json::json!([
+            {"type": "loopback", "address": "127.0.0.1", "port": 9},
+            {"type": "relay", "channel": "room-1"}
+        ]);
+        let uri = encode_invitation(&document).unwrap();
+        let decoded = decode_invitation(&uri).unwrap();
+        assert_eq!(decoded["transport"]["type"], "loopback");
+        assert_eq!(decoded["transports"].as_array().unwrap().len(), 2);
+        assert_eq!(decoded["transports"][1]["type"], "relay");
+    }
+
+    #[test]
+    fn encode_rejects_oversized_invitations() {
+        let mut document = doc();
+        document["secret"] = Value::String("x".repeat(MAX_INVITATION_BYTES + 1));
+        let err = encode_invitation(&document).unwrap_err();
+        assert_eq!(err.message, "invitation too large");
+    }
+
+    #[test]
+    fn decode_accepts_raw_json_and_canonically_padded_base64() {
+        let mut document = doc();
+        document["protocol"] = json!(PROTOCOL_NAME);
+        document["version"] = json!(PROTOCOL_VERSION);
+        let raw = serde_json::to_string(&document).unwrap();
+        let decoded = decode_invitation(&raw).unwrap();
+        assert_eq!(decoded["secret"], "secret-value");
+
+        // A sender that pads its base64 (length % 4 == 0) must also decode.
+        let padded = base64::engine::general_purpose::URL_SAFE
+            .encode(serde_json::to_vec(&document).unwrap());
+        assert_eq!(padded.len() % 4, 0);
+        let uri = format!("{INVITATION_PREFIX}{padded}");
+        let decoded = decode_invitation(&uri).unwrap();
+        assert_eq!(decoded["workspace_id"], "workspace_abc");
+    }
+
+    #[test]
+    fn decode_rejects_missing_required_fields_and_wrong_protocol() {
+        let mut document = doc();
+        document["protocol"] = json!(PROTOCOL_NAME);
+        document["version"] = json!(PROTOCOL_VERSION);
+        document.as_object_mut().unwrap().remove("secret");
+        let raw = serde_json::to_string(&document).unwrap();
+        let err = decode_invitation(&raw).unwrap_err();
+        assert_eq!(err.message, "invitation missing secret");
+
+        let mut wrong = doc();
+        wrong["protocol"] = json!("otherroom");
+        wrong["version"] = json!(PROTOCOL_VERSION);
+        let raw = serde_json::to_string(&wrong).unwrap();
+        let err = decode_invitation(&raw).unwrap_err();
+        assert_eq!(err.message, "invitation protocol is not commonroom");
+    }
+
+    #[test]
+    fn decode_accepts_numeric_version_field() {
+        let document = serde_json::json!({
+            "protocol": "commonroom",
+            "version": 1,
+            "transport": {"type": "loopback"},
+            "workspace_id": "w",
+            "secret": "s",
+            "expires_at": "t",
+            "capabilities": []
+        });
+        let decoded = decode_invitation(&document.to_string()).unwrap();
+        assert_eq!(decoded["workspace_id"], "w");
+    }
+
+    #[test]
+    fn normalize_capabilities_trims_dedupes_and_rejects_unknown() {
+        let values = vec![
+            " read ".to_string(),
+            "read".to_string(),
+            String::new(),
+            "  ".to_string(),
+            "observe".to_string(),
+        ];
+        assert_eq!(
+            normalize_capabilities(&values).unwrap(),
+            vec!["read".to_string(), "observe".to_string()]
+        );
+        let err = normalize_capabilities(&vec!["fly".to_string()]).unwrap_err();
+        assert_eq!(err.message, "unknown capability 'fly'");
+    }
+
+    #[test]
+    fn normalize_capabilities_collapses_star() {
+        let values = vec!["*".to_string(), "read".to_string()];
+        assert_eq!(
+            normalize_capabilities(&values).unwrap(),
+            vec!["*".to_string()]
+        );
+    }
+
+    #[test]
+    fn capabilities_from_permissions_handles_lists_and_defaults() {
+        assert_eq!(
+            capabilities_from_permissions(None).unwrap(),
+            DEFAULT_AGENT_CAPABILITIES
+                .iter()
+                .map(|item| (*item).to_string())
+                .collect::<Vec<_>>()
+        );
+        assert_eq!(
+            capabilities_from_permissions(Some("admin")).unwrap(),
+            vec!["*".to_string()]
+        );
+        assert_eq!(
+            capabilities_from_permissions(Some("read, commit")).unwrap(),
+            vec!["read".to_string(), "commit".to_string()]
+        );
+        let err = capabilities_from_permissions(Some("read, nope")).unwrap_err();
+        assert_eq!(err.message, "unknown capability 'nope'");
+    }
+
+    #[test]
+    fn has_capability_requires_an_exact_or_wildcard_match() {
+        let granted = vec!["read".to_string(), "commit".to_string()];
+        assert!(has_capability(&granted, "read"));
+        assert!(!has_capability(&granted, "write"));
+        assert!(!has_capability(&granted, ""));
+    }
+
+    #[test]
+    fn is_remote_invitation_recognizes_uris_and_json() {
+        assert!(is_remote_invitation("commonroom://join/abc"));
+        assert!(is_remote_invitation(r#"{"protocol":"commonroom"}"#));
+        assert!(!is_remote_invitation("plain-token"));
+        assert!(!is_remote_invitation(""));
+    }
+
+    #[test]
+    fn error_values_promote_recovery_fields_and_nest_the_rest() {
+        let err = stale_version("stale")
+            .detail("base_version", 3)
+            .detail("opaque", "hidden-value");
+        let value = err.to_value();
+        assert_eq!(value["error"], "stale_version");
+        assert_eq!(value["base_version"], 3);
+        assert!(value.get("opaque").is_none());
+        assert_eq!(value["details"]["opaque"], "hidden-value");
+        assert_eq!(value["details"]["base_version"], 3);
+    }
+
+    #[test]
+    fn error_constructors_use_stable_codes_and_statuses() {
+        let cases: Vec<(CommonroomError, &str, u16)> = vec![
+            (unauthorized("x"), "unauthorized", 401),
+            (permission_denied("x"), "permission_denied", 403),
+            (invitation_expired(), "invitation_expired", 403),
+            (invitation_revoked(), "invitation_revoked", 403),
+            (invitation_redeemed(), "invitation_redeemed", 403),
+            (unsupported_version("x"), "unsupported_version", 400),
+            (session_expired(), "session_expired", 401),
+            (lease_conflict("x"), "lease_conflict", 409),
+            (stale_version("x"), "stale_version", 409),
+            (proposal_not_found("x"), "proposal_not_found", 404),
+            (proposal_conflict("x"), "proposal_conflict", 409),
+            (invalid_region("x"), "invalid_region", 400),
+            (version_not_found("x"), "version_not_found", 404),
+            (transport_unavailable("x"), "transport_unavailable", 503),
+            (limit_exceeded("x"), "limit_exceeded", 429),
+            (invalid_request("x"), "invalid_request", 400),
+            (baton_held("x"), "baton_held", 409),
+            (baton_required("x"), "baton_required", 409),
+            (baton_expired("x"), "baton_expired", 409),
+            (baton_renewal_limit("x"), "baton_renewal_limit", 409),
+            (mode_mismatch("x"), "mode_mismatch", 409),
+            (question_not_found("x"), "question_not_found", 404),
+            (internal_error("x"), "error", 500),
+        ];
+        for (err, code, status) in cases {
+            assert_eq!(err.code, code);
+            assert_eq!(err.http_status, status);
+        }
+    }
+
+    #[test]
+    fn discovery_and_protocol_documents_stay_consistent() {
+        let discovery = discovery_document("workspace_abc");
+        assert_eq!(discovery["protocol"], PROTOCOL_NAME);
+        assert_eq!(discovery["protocol_version"], PROTOCOL_VERSION);
+        assert_eq!(discovery["workspace_id"], "workspace_abc");
+        let operations: Vec<&str> = discovery["operations"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|item| item.as_str().unwrap())
+            .collect();
+        assert!(operations.contains(&"workspace.read"));
+        assert!(operations.contains(&"session.join"));
+
+        let protocol = protocol_document();
+        assert_eq!(protocol["version"], PROTOCOL_VERSION);
+        let names: Vec<&str> = protocol["operations"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|item| item["name"].as_str().unwrap())
+            .collect();
+        assert_eq!(names.len(), OPERATIONS.len());
+        assert_eq!(
+            protocol["errors"].as_array().unwrap().len(),
+            ERROR_CODES.len()
+        );
+    }
+
+    #[test]
+    fn every_operation_capability_is_a_known_capability() {
+        for operation in OPERATIONS {
+            // session.join is gated by possession of an invitation, not a
+            // granted capability, so it declares the pseudo-capability
+            // "invitation" instead of an entry in CAPABILITIES.
+            if operation.capability == "invitation" {
+                assert_eq!(operation.name, "session.join");
+                continue;
+            }
+            assert!(
+                CAPABILITIES.contains(&operation.capability),
+                "operation {} declares unknown capability {}",
+                operation.name,
+                operation.capability
+            );
+        }
+    }
+
+    #[test]
+    fn limits_match_the_documented_room_defaults() {
+        let limits = Limits::default();
+        assert_eq!(limits.default_lease_minutes, 15);
+        assert_eq!(limits.max_lease_minutes, 120);
+        assert_eq!(limits.default_invite_minutes, 60);
+        assert_eq!(limits.max_invite_minutes, 60 * 24 * 7);
+        assert_eq!(limits.default_session_minutes, 8 * 60);
+        assert_eq!(limits.max_session_minutes, 24 * 60);
+    }
+
+    #[test]
+    fn paste_message_carries_the_dialer_invocation() {
+        let message = paste_message("commonroom://join/abc");
+        assert!(message.contains("ce"));
+        assert!(message.contains("\"mcp\""));
+        assert!(message.contains("--invite"));
+        assert!(message.contains("commonroom://join/abc"));
     }
 }
